@@ -71,6 +71,33 @@ final class HQMobileUITests: XCTestCase {
         waitForExpectations(timeout: 10)
     }
 
+    func testToolbarShowsSyncActivityDuringSlowRefresh() throws {
+        let library = """
+        {"hq_mobile":1,"projects":[],"todos":[],"routines":[
+          {"id":"review","revision":"r","title":"Weekly review","available_on":"2001-01-01","next_due":"2001-01-02"}]}
+        """
+        try withLibrary(library) { app, captures in
+            let complete = app.buttons["Complete Weekly review"]
+            XCTAssertTrue(complete.waitForExistence(timeout: 12))
+            let bar = app.navigationBars["My Plate"]
+            let activity = bar.descendants(matching: .any)["sync-activity"]
+            XCTAssertFalse(activity.exists)
+
+            // Hold the library write grant so the phone's next coordinated read must wait.
+            let url = captures.deletingLastPathComponent().appendingPathComponent("library.json")
+            var error: NSError?
+            NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &error) { _ in
+                complete.tap()
+                XCTAssertTrue(activity.waitForExistence(timeout: 8))
+                XCTAssertTrue(bar.buttons["Settings"].isHittable)
+            }
+            XCTAssertNil(error)
+            XCTAssertTrue(activity.waitForNonExistence(timeout: 8))
+            bar.buttons["Settings"].tap()
+            XCTAssertTrue(app.staticTexts["Pending edits, 1"].exists)
+        }
+    }
+
     func testPlateAndFullSwipes() throws {
         let library = """
         {"hq_mobile":1,"statuses":["my-plate","waiting"],"projects":[

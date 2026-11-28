@@ -47,6 +47,7 @@ private struct ActionSheet: Identifiable {
 
 struct ProjectsView: View {
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sampleFolder: URL?
     @State private var projects: [Card] = []
     @State private var todos: [LiveHQ.Library.Todo] = []
@@ -69,7 +70,8 @@ struct ProjectsView: View {
     @State private var saved = false
     @State private var problem: String?
     @State private var navigation: [Destination] = []
-    @State private var refreshID = UUID()
+    @State private var refreshID: UUID?
+    @State private var showsSyncActivity = false
     @FocusState private var editingTitle: Bool
 
     var body: some View {
@@ -128,6 +130,11 @@ struct ProjectsView: View {
                 await refresh()
             }
         }.onChange(of: phase) { _, phase in if phase == .active { Task { await refresh() } } }
+        .task(id: refreshID != nil) {
+            guard refreshID != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+            showsSyncActivity = refreshID != nil
+        }
     }
 
     private func reviewNavigation(visible: [Card], projected: [Card], availableTodos: [LiveHQ.Library.Todo], now: Date) -> some View {
@@ -167,7 +174,20 @@ struct ProjectsView: View {
                         Button("All Projects", systemImage: "folder") { navigation.append(.allProjects) }
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if showsSyncActivity {
+                        Group {
+                            if reduceMotion {
+                                Image(systemName: "arrow.triangle.2.circlepath").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                ProgressView().controlSize(.small).tint(.secondary)
+                            }
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Syncing")
+                        .accessibilityIdentifier("sync-activity")
+                        .allowsHitTesting(false)
+                    }
                     Button("Settings", systemImage: "gearshape") { showingSettings = true }
                 }
             }
@@ -453,6 +473,12 @@ struct ProjectsView: View {
         }
         let token = UUID()
         refreshID = token
+        defer {
+            if refreshID == token {
+                refreshID = nil
+                showsSyncActivity = false
+            }
+        }
         do {
             let expected = liveID
             let (id, library, renewed) = try await Task.detached {
