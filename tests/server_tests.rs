@@ -239,11 +239,21 @@ for line in sys.stdin:
     assert_eq!(starts[0]["params"]["cwd"], starts[1]["params"]["cwd"]);
     assert!(starts[0]["params"].get("projectId").is_none());
     assert_eq!(starts[1]["params"]["projectId"], "hq-project");
-    let fallback = calls
+    let names: Vec<_> = calls
         .iter()
-        .find(|call| call["method"] == "thread/name/set")
-        .unwrap();
-    assert_eq!(fallback["params"]["name"], "HQ: Project");
+        .filter(|call| call["method"] == "thread/name/set")
+        .map(|call| {
+            let params = &call["params"];
+            (params["threadId"].as_str(), params["name"].as_str())
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (Some("runtime-1"), Some("HQ: Project")),
+            (Some("runtime-2"), Some("HQ: My empty chat")),
+        ]
+    );
     let resumes: Vec<_> = calls
         .iter()
         .filter(|call| call["method"] == "thread/resume")

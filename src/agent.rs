@@ -1344,21 +1344,18 @@ impl CodexClient {
         title: Option<&str>,
         mut params: Value,
     ) -> Result<Value, AgentError> {
-        if params["ephemeral"] == false {
+        let persistent = params["ephemeral"] == false;
+        if persistent {
             if let Some(project_id) = self.project_for_directory(hq_dir) {
                 params["projectId"] = json!(project_id);
             }
         }
-        let persistent = params["ephemeral"] == false;
         let result = self.request("thread/start", params)?;
-        if persistent
-            && result
-                .pointer("/thread/projectId")
-                .and_then(Value::as_str)
-                .is_none()
-        {
+        // Desktop can list the chat as projectless even when app-server assigns it.
+        if persistent {
             if let Some(thread_id) = result.pointer("/thread/id").and_then(Value::as_str) {
-                let name = format!("HQ: {}", title.unwrap_or("Chat"));
+                let title = title.unwrap_or("Chat");
+                let name = format!("HQ: {}", title.strip_prefix("HQ: ").unwrap_or(title));
                 let _ = self.request(
                     "thread/name/set",
                     json!({ "threadId": thread_id, "name": name }),
