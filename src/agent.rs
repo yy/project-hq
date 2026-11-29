@@ -409,15 +409,15 @@ impl AgentManager {
 
         let scope = WorkspaceScope::from_dir(hq_dir);
         let base_files = collect_project_files(hq_dir, &scope)?;
-        if let Some(file) = &options.project_file {
-            if base_files
+        let project_title = if let Some(file) = &options.project_file {
+            let project = base_files
                 .get(file)
                 .and_then(|text| Project::from_text(text, "", file))
-                .is_none()
-            {
-                return Err(ProjectFileError::InvalidPath(file.clone()).into());
-            }
-        }
+                .ok_or_else(|| ProjectFileError::InvalidPath(file.clone()))?;
+            Some(project.title)
+        } else {
+            None
+        };
         let workspace = if let Some(store) = &self.inner.persistence {
             let workspace = Builder::new()
                 .prefix("hq-agent-")
@@ -458,7 +458,7 @@ impl AgentManager {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(DEFAULT_EFFORT);
         params["config"] = json!({ "model_reasoning_effort": effort });
-        let result = client.request("thread/start", params)?;
+        let result = client.start_thread(hq_dir, project_title.as_deref(), params)?;
         let thread_id = result
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -553,7 +553,11 @@ impl AgentManager {
                 object.remove("threadId");
                 object.remove("excludeTurns");
                 object.insert("ephemeral".into(), json!(false));
-                let result = client.request("thread/start", params)?;
+                let result = client.start_thread(
+                    hq_dir,
+                    saved.chat.title_custom.then_some(saved.chat.title.as_str()),
+                    params,
+                )?;
                 runtime_id = result
                     .pointer("/thread/id")
                     .and_then(Value::as_str)
@@ -564,7 +568,18 @@ impl AgentManager {
                 store.save_runtime_thread(id, &runtime_id)?;
             }
             result => {
-                result?;
+                let result = result?;
+                if result
+                    .pointer("/thread/projectId")
+                    .is_some_and(Value::is_null)
+                {
+                    if let Some(project_id) = client.project_for_directory(hq_dir) {
+                        let _ = client.request(
+                            "thread/metadata/update",
+                            json!({ "threadId": runtime_id, "projectId": project_id }),
+                        );
+                    }
+                }
             }
         }
         client.attach_conversation(id, &runtime_id);
@@ -1321,6 +1336,65 @@ impl CodexClient {
 
     fn attach_conversation(&self, id: &str, runtime_id: &str) {
         *self.io.conversation_id.lock().unwrap() = Some((id.into(), runtime_id.into()));
+    }
+
+    fn start_thread(
+        &self,
+        hq_dir: &Path,
+        title: Option<&str>,
+        mut params: Value,
+    ) -> Result<Value, AgentError> {
+        if params["ephemeral"] == false {
+            if let Some(project_id) = self.project_for_directory(hq_dir) {
+                params["projectId"] = json!(project_id);
+            }
+        }
+        let persistent = params["ephemeral"] == false;
+        let result = self.request("thread/start", params)?;
+        if persistent
+            && result
+                .pointer("/thread/projectId")
+                .and_then(Value::as_str)
+                .is_none()
+        {
+            if let Some(thread_id) = result.pointer("/thread/id").and_then(Value::as_str) {
+                let name = format!("HQ: {}", title.unwrap_or("Chat"));
+                let _ = self.request(
+                    "thread/name/set",
+                    json!({ "threadId": thread_id, "name": name }),
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    fn project_for_directory(&self, hq_dir: &Path) -> Option<String> {
+        let hq_dir = hq_dir.canonicalize().ok()?;
+        let mut cursor = Value::Null;
+        loop {
+            let page = self
+                .request("project/list", json!({ "cursor": cursor, "limit": 100 }))
+                .ok()?;
+            for project in page["data"].as_array()? {
+                let matches = project["roots"].as_array().is_some_and(|roots| {
+                    roots.iter().any(|root| {
+                        root["path"].as_str().is_some_and(|path| {
+                            Path::new(path)
+                                .canonicalize()
+                                .is_ok_and(|path| path == hq_dir)
+                        })
+                    })
+                });
+                if matches {
+                    return project["id"].as_str().map(str::to_owned);
+                }
+            }
+            let next = page.get("nextCursor").filter(|cursor| cursor.is_string())?;
+            if next == &cursor {
+                return None;
+            }
+            cursor = next.clone();
+        }
     }
 
     fn request(&self, method: &str, mut params: Value) -> Result<Value, AgentError> {

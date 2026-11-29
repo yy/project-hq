@@ -94,10 +94,15 @@ for line in sys.stdin:
     if 'id' not in request:
         continue
     result = {}
-    if method == 'thread/start':
+    if method == 'project/list':
+        if log.with_suffix('.catalog').exists():
+            result = {'data': [{'id': 'hq-project', 'roots': [{'path': str(log.parent / 'hq')}]}]}
+        else:
+            result = {'data': []}
+    elif method == 'thread/start':
         count = sum(json.loads(line).get('method') == 'thread/start' for line in log.read_text().splitlines())
         thread_id = 'runtime-' + str(count)
-        result = {'thread': {'id': thread_id}, 'model': 'test-model', 'modelProvider': 'test', 'reasoningEffort': 'low'}
+        result = {'thread': {'id': thread_id, 'projectId': params.get('projectId')}, 'model': 'test-model', 'modelProvider': 'test', 'reasoningEffort': 'low'}
     elif method == 'thread/resume':
         thread_id = params['threadId']
         if not persisted.exists() or persisted.read_text() != thread_id:
@@ -142,6 +147,7 @@ for line in sys.stdin:
         200
     );
     drop(server);
+    fs::write(log.with_extension("catalog"), "").unwrap();
 
     let (server, port) = start_chat_server(&data, &config, &runtime, &log);
     let (status, resumed) = chat_request(
@@ -225,13 +231,19 @@ for line in sys.stdin:
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|call| call["method"] == "thread/start")
-            .count(),
-        2
-    );
+    let starts: Vec<_> = calls
+        .iter()
+        .filter(|call| call["method"] == "thread/start")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["params"]["cwd"], starts[1]["params"]["cwd"]);
+    assert!(starts[0]["params"].get("projectId").is_none());
+    assert_eq!(starts[1]["params"]["projectId"], "hq-project");
+    let fallback = calls
+        .iter()
+        .find(|call| call["method"] == "thread/name/set")
+        .unwrap();
+    assert_eq!(fallback["params"]["name"], "HQ: Project");
     let resumes: Vec<_> = calls
         .iter()
         .filter(|call| call["method"] == "thread/resume")
@@ -278,12 +290,22 @@ for line in sys.stdin:
         time.sleep(0.3)
     if method in ('thread/start', 'thread/resume'):
         workspace = pathlib.Path(params['cwd'])
-        result = {'thread': {'id':'thread-test'}, 'model':'test-model', 'modelProvider':'test', 'reasoningEffort':'low'}
+        if method == 'thread/start':
+            count = sum(json.loads(line).get('method') == 'thread/start' for line in pathlib.Path(os.environ['HQ_TEST_RUNTIME_LOG']).read_text().splitlines())
+            thread_id = 'thread-test' if count == 1 else 'another-thread'
+        else:
+            thread_id = params['threadId']
+        result = {'thread': {'id':thread_id, 'projectId':params.get('projectId')}, 'model':'test-model', 'modelProvider':'test', 'reasoningEffort':'low'}
+    elif method == 'project/list':
+        if params.get('cursor') is None:
+            result = {'data': [{'id':'other-project', 'roots':[{'path':str(pathlib.Path(os.environ['HQ_TEST_RUNTIME_LOG']).parent)}]}], 'nextCursor':'page-2'}
+        else:
+            result = {'data': [{'id':'hq-project', 'roots':[{'path':str(pathlib.Path(os.environ['HQ_TEST_RUNTIME_LOG']).parent / 'hq')}]}], 'nextCursor':None}
     elif method == 'turn/start':
         result = {'turn': {'id': 'turn-test'}}
     send({'id':request['id'], 'result':result})
     if method == 'turn/start':
-        if 'stage edit' in params['input'][0]['text']:
+        if any(text in params['input'][0]['text'] for text in ('stage edit', 'First request')):
             (workspace / 'personal/project.md').write_text('---\ntitle: Project\nstatus: active\n---\n\nAgent edit.\n')
         send({'method':'turn/started','params':{'threadId':'thread-test','turn':{'id':'turn-test'}}})
         send({'method':'item/agentMessage/delta','params':{'threadId':'thread-test','itemId':'reply-' + str(uuid.uuid4()),'delta':'Saved reply'}})
@@ -347,6 +369,12 @@ for line in sys.stdin:
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(saved[0]["entries"][1]["text"], "Saved reply");
+    let original = fs::read_to_string(data.join("personal/project.md")).unwrap();
+    assert!(original.contains("Review draft"));
+    assert_eq!(
+        chat_request(port, "/api/agent/change?thread_id=thread-test", None).1["changed"],
+        true
+    );
     assert_eq!(
         chat_request(
             port,
@@ -355,6 +383,14 @@ for line in sys.stdin:
         )
         .0,
         200
+    );
+    assert!(fs::read_to_string(data.join("personal/project.md"))
+        .unwrap()
+        .contains("Agent edit."));
+    assert_eq!(chat_request(port, "/api/undo", Some(json!({}))).0, 200);
+    assert_eq!(
+        fs::read_to_string(data.join("personal/project.md")).unwrap(),
+        original
     );
     assert_eq!(
         chat_request(
@@ -602,14 +638,37 @@ for line in sys.stdin:
     assert_eq!(saved[0]["ui"]["queue"][0]["id"], "request-2");
     assert_eq!(saved[0]["ui"]["draft"], "Draft survives restart");
     assert_eq!(saved[0]["entries"], archived["entries"]);
-    let calls = fs::read_to_string(log).unwrap();
+    let (status, other) = chat_request(port, "/api/agent/session", Some(json!({})));
+    assert_eq!(status, 200, "{other}");
+    assert_eq!(other["thread_id"], "another-thread");
+    let calls: Vec<serde_json::Value> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let starts: Vec<_> = calls
+        .iter()
+        .filter(|call| call["method"] == "thread/start")
+        .map(|call| &call["params"])
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0]["cwd"], starts[1]["cwd"]);
+    for params in starts {
+        assert_eq!(params["projectId"], "hq-project");
+        assert_eq!(params["sandbox"], "workspace-write");
+        assert_eq!(params["approvalPolicy"], "never");
+        let workspace = std::path::Path::new(params["cwd"].as_str().unwrap());
+        assert_ne!(workspace, data.as_path());
+        assert!(workspace.join(".git").is_dir());
+    }
+    assert!(calls.iter().any(|call| {
+        call["method"] == "thread/metadata/update"
+            && call["params"] == json!({"threadId":"thread-test", "projectId":"hq-project"})
+    }));
     assert_eq!(
         calls
-            .lines()
-            .filter(
-                |line| serde_json::from_str::<serde_json::Value>(line).unwrap()["method"]
-                    == "turn/start"
-            )
+            .iter()
+            .filter(|call| call["method"] == "turn/start")
             .count(),
         4
     );
