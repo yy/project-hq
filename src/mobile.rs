@@ -15,7 +15,7 @@ use crate::task::{ensure_task_files, resolve_task_path, validate_task_text, TODO
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-pub fn library(root: &Path, model: &str) -> Result<Value> {
+pub fn library(root: &Path, model: &str, receipts: &Path) -> Result<Value> {
     fs::read_dir(root)?;
     let config = Config::load(root);
     let cache = OverviewManager::new();
@@ -70,6 +70,7 @@ pub fn library(root: &Path, model: &str) -> Result<Value> {
     });
     Ok(
         json!({"hq_mobile": 1, "projects": cards, "todos": todos, "statuses": config.statuses,
+        "received_captures": received_captures(root, receipts)?,
         "routines": routines}),
     )
 }
@@ -111,6 +112,32 @@ fn valid_id(id: &str) -> bool {
                 b.is_ascii_hexdigit()
             }
         })
+}
+
+fn received_captures(root: &Path, receipts: &Path) -> Result<Vec<String>> {
+    let dir = receipts.join(hash(root.canonicalize()?.as_os_str().as_encoded_bytes()));
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !valid_id(&id) {
+            continue;
+        }
+        // A broken receipt must neither acknowledge an import nor hide the rest of the library.
+        let receipt = fs::read(entry.path())
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Receipt>(&data).ok());
+        if receipt.is_some_and(|receipt| receipt.done) {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 /// Called under the same mutation lock as desktop task edits. Only append to todo.txt.
@@ -427,6 +454,10 @@ mod tests {
         );
         fs::write(&todo, "A different task\n").unwrap();
         receive(vault.path(), state.path(), &capture).unwrap();
+        fs::write(vault.path().join("hq.toml"), "tracks = []").unwrap();
+        let snapshot = library(vault.path(), "test", state.path()).unwrap();
+        assert_eq!(snapshot["received_captures"], json!([capture.id]));
+        assert_eq!(snapshot["todos"][0]["title"], "A different task");
         capture.text = "Changed payload".into();
         assert!(receive(vault.path(), state.path(), &capture).is_err());
         assert_eq!(fs::read_to_string(todo).unwrap(), "A different task\n");
@@ -441,7 +472,7 @@ mod tests {
         let source = "---\ntype: routine\ntitle: Review\narea: work\nrepeat: 2 hours\nrepeat_from: completion\navailable_before: 0 hours\nnext_due: 2026-11-23 09:00\n---\nNotes\n";
         crate::routine::write_new_routine_text(root, file, source).unwrap();
         fs::write(root.join("hq.toml"), "tracks = []").unwrap();
-        let snapshot = library(root, "test").unwrap();
+        let snapshot = library(root, "test", receipts.path()).unwrap();
         let revision = &snapshot["routines"][0]["revision"];
         assert_eq!(revision, &hash(source.as_bytes()));
         let undo = crate::undo::UndoManager::new();
@@ -506,7 +537,7 @@ mod tests {
         for name in ["one.md", "general.md"] {
             fs::write(root.join("work").join(name), src).unwrap();
         }
-        let data = library(root, "test-model").unwrap();
+        let data = library(root, "test-model", vault.path()).unwrap();
         let projects = data["projects"].as_array().unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0]["id"], "work/one.md");

@@ -100,10 +100,10 @@ public struct MobileFolder: Sendable {
 
     public func enqueue(_ capture: MobileCapture) throws {
         guard capture.workspace == id else { throw CocoaError(.fileWriteInvalidFileName) }
-        let target = captures.appendingPathComponent(capture.id.uuidString + ".json")
-        try place(capture, at: target)
+        try place(capture, at: captureURL(capture.id))
     }
 
+    public func captureURL(_ id: UUID) -> URL { captures.appendingPathComponent(id.uuidString + ".json") }
     public func editURL(_ id: UUID) -> URL { captures.appendingPathComponent("Edit-" + id.uuidString + ".json") }
     public func resultURL(_ id: UUID) -> URL { captures.appendingPathComponent("Result-" + id.uuidString + ".json") }
 

@@ -190,15 +190,19 @@ async fn get_tasks(State(state): State<Arc<AppState>>) -> ApiResult<Vec<Task>> {
 }
 
 async fn mobile_library(State(state): State<Arc<AppState>>) -> ApiResult<serde_json::Value> {
+    // Publish imported captures and their todo rows from the same mutation boundary.
+    let _mutation = state.mutations.lock().await;
     let model = state
         .ai_settings
         .read()
         .map_err(|e| user_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .model;
     let root = state.hq_dir.clone();
-    let result = tokio::task::spawn_blocking(move || crate::mobile::library(&root, &model))
-        .await
-        .map_err(|e| user_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let receipts = mobile_receipts()?;
+    let result =
+        tokio::task::spawn_blocking(move || crate::mobile::library(&root, &model, &receipts))
+            .await
+            .map_err(|e| user_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(result.map_err(|e| {
         user_error(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
     })?))

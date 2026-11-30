@@ -2,6 +2,12 @@ import CryptoKit
 import Foundation
 import OSLog
 
+extension MobileCapture: Identifiable {
+    var todoRevision: String {
+        SHA256.hash(data: Data("\(date) \(text)".utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 struct Summary: Decodable {
     struct Section: Decodable { let text: String }
     struct Overview: Decodable {
@@ -167,7 +173,8 @@ enum Workspace {
 
 enum LiveHQ {
     private static let refreshLock = NSLock()
-    private static let localEditsLock = NSLock()
+    private static let localQueueLock = NSLock()
+    private static let captureExtensions: Set<String> = ["json", "sent"]
     private static let log = Logger(subsystem: "net.yulab.project-hq.mobile", category: "sync")
     enum ConnectionError: Error { case differentLibrary }
     struct Library: Decodable {
@@ -203,6 +210,7 @@ enum LiveHQ {
         let todos: [Todo]
         let routines: [Routine]?
         let statuses: [String]?
+        let received_captures: Set<UUID>?
 
         static func decode(_ data: Data) throws -> Self {
             let library = try JSONDecoder().decode(Self.self, from: data)
@@ -229,12 +237,23 @@ enum LiveHQ {
         URL.applicationSupportDirectory.appendingPathComponent("Captures-\(id.uuidString)")
     }
 
+    static func pendingCaptures(_ id: UUID) throws -> [MobileCapture] {
+        try localQueueLock.withLock {
+            let dir = outbox(id)
+            guard FileManager.default.fileExists(atPath: dir.path) else { return [] }
+            return try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+                .filter { captureExtensions.contains($0.pathExtension) }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .map { try JSONDecoder().decode(MobileCapture.self, from: Data(contentsOf: $0)) }
+        }
+    }
+
     static func editsFolder(_ id: UUID) -> URL {
         URL.applicationSupportDirectory.appendingPathComponent("Edits-" + id.uuidString)
     }
 
     static func pending(_ id: UUID) throws -> [MobileEdit] {
-        try localEditsLock.withLock { try readPending(id) }
+        try localQueueLock.withLock { try readPending(id) }
     }
 
     private static func readPending(_ id: UUID) throws -> [MobileEdit] {
@@ -246,8 +265,8 @@ enum LiveHQ {
     }
 
     static func save(_ edit: MobileEdit) throws {
-        localEditsLock.lock()
-        defer { localEditsLock.unlock() }
+        localQueueLock.lock()
+        defer { localQueueLock.unlock() }
         if try readPending(edit.workspace).contains(where: { $0.targets(project: edit.project, routine: edit.routine, revision: edit.revision) }) {
             throw NSError(domain: "HQ", code: 1, userInfo: [NSLocalizedDescriptionKey: "An edit to this item is already waiting to sync."])
         }
@@ -259,11 +278,11 @@ enum LiveHQ {
     static func issuesKey(_ id: UUID) -> String { "editIssues-" + id.uuidString }
 
     // Each file is an independent, idempotent delivery. Keep failed items for the next pass.
-    private static func drain(_ folder: URL, send: (URL) throws -> Void) {
+    private static func drain(_ folder: URL, extensions: Set<String> = ["json"], send: (URL) throws -> Void) {
         guard FileManager.default.fileExists(atPath: folder.path) else { return }
         do {
             let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            for file in files where file.pathExtension == "json" {
+            for file in files where extensions.contains(file.pathExtension) {
                 do { try send(file) } catch { logRetry(error) }
             }
         } catch { logRetry(error) }
@@ -292,7 +311,7 @@ enum LiveHQ {
                 issues[edit.id.uuidString] = edit.title + " — " + message
                 UserDefaults.standard.set(issues, forKey: key)
             }
-            try localEditsLock.withLock { try FileManager.default.removeItem(at: file) }
+            try localQueueLock.withLock { try FileManager.default.removeItem(at: file) }
             try live.acknowledge(response, bytes: bytes)
         }
     }
@@ -318,17 +337,34 @@ enum LiveHQ {
                 if (try? Data(contentsOf: target)) != bytes { try bytes.write(to: target, options: .atomic) }
                 return library
             }
-            drain(outbox(live.id)) { file in
-                let item = try JSONDecoder().decode(MobileCapture.self, from: Data(contentsOf: file))
-                try live.enqueue(item)
-                try FileManager.default.removeItem(at: file)
-            }
-            deliverEdits(live, libraryAvailable: (try? snapshot.get()) != nil)
+            let library = try? snapshot.get()
+            deliverCaptures(live, library: library)
+            deliverEdits(live, libraryAvailable: library != nil)
             return (live.id, try snapshot.get())
         }
     }
 
-    static func capture(_ text: String, id: UUID) throws {
+    private static func deliverCaptures(_ live: MobileFolder, library: Library?) {
+        drain(outbox(live.id), extensions: captureExtensions) { file in
+            let item = try JSONDecoder().decode(MobileCapture.self, from: Data(contentsOf: file))
+            let sent = file.pathExtension == "sent"
+            let remote = live.captureURL(item.id)
+            // Older Mac builds acknowledge an upload by removing its request after import.
+            let legacyReceipt = sent && library != nil && library?.received_captures == nil && !MobileFolder.exists(remote)
+            if library?.received_captures?.contains(item.id) == true || legacyReceipt {
+                try localQueueLock.withLock { try FileManager.default.removeItem(at: file) }
+            } else if !sent {
+                try live.enqueue(item)
+                try localQueueLock.withLock {
+                    try FileManager.default.moveItem(at: file, to: file.deletingPathExtension().appendingPathExtension("sent"))
+                }
+            } else if library?.received_captures != nil && !MobileFolder.exists(remote) {
+                try live.enqueue(item)
+            }
+        }
+    }
+
+    static func capture(_ text: String, id: UUID) throws -> MobileCapture {
         let date = DateFormatter()
         date.locale = Locale(identifier: "en_US_POSIX")
         date.dateFormat = "yyyy-MM-dd"
@@ -336,6 +372,7 @@ enum LiveHQ {
         let folder = outbox(id)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try JSONEncoder().encode(item).write(to: folder.appendingPathComponent(item.id.uuidString + ".json"), options: .atomic)
+        return item
     }
 }
 

@@ -39,6 +39,7 @@ enum MobileBridge {
                                 let capture = try JSONDecoder().decode(MobileCapture.self, from: bytes)
                                 guard capture.workspace == folder.id, capture.id == expected else { throw CocoaError(.fileReadCorruptFile) }
                                 _ = try await controller.apiData(path: "/api/mobile/capture", body: bytes, forVault: vault)
+                                try folder.publish(try await controller.apiData(path: "/api/mobile/library", forVault: vault))
                             }
                             try folder.acknowledge(url, bytes: bytes)
                         } catch { log.error("Mobile capture pending: \(error.localizedDescription, privacy: .public)") }

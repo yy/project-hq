@@ -71,6 +71,42 @@ final class HQMobileUITests: XCTestCase {
         waitForExpectations(timeout: 10)
     }
 
+    func testSavedCaptureIsVisibleBeforeAndAfterMacImport() throws {
+        try withLibrary(#"{"hq_mobile":1,"projects":[],"todos":[],"received_captures":[]}"#) { app, captures in
+            let library = captures.deletingLastPathComponent().appendingPathComponent("library.json")
+            XCTAssertTrue(app.staticTexts["Nothing on your plate"].waitForExistence(timeout: 12))
+            try FileManager.default.removeItem(at: library)
+            app.buttons["Quick capture"].tap()
+            let field = app.descendants(matching: .any)["capture-title"]
+            field.tap()
+            field.typeText("Review lab budget")
+            app.buttons["Save"].tap()
+            app.buttons["View saved todo"].tap()
+            XCTAssertTrue(app.navigationBars["Todos"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.staticTexts["Review lab budget"].exists)
+            try checkEdits(in: captures) { files, _ in files.contains { $0["text"] as? String == "Review lab budget" } }
+            let request = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: captures, includingPropertiesForKeys: nil).first)
+            let id = try XCTUnwrap(UUID(uuidString: request.deletingPathExtension().lastPathComponent))
+
+            app.terminate()
+            app.launch()
+            app.navigationBars["My Plate"].buttons["Lists"].tap()
+            app.buttons["Todos"].tap()
+            XCTAssertTrue(app.staticTexts["Review lab budget"].waitForExistence(timeout: 5))
+
+            // The Mac renamed it before the phone received its first updated library.
+            let imported = """
+            {"hq_mobile":1,"projects":[],"todos":[{"line":0,"title":"Review revised budget","waiting":false}],
+             "received_captures":["\(id.uuidString)"]}
+            """
+            try imported.write(to: library, atomically: true, encoding: .utf8)
+            XCUIDevice.shared.press(.home)
+            app.activate()
+            XCTAssertTrue(app.staticTexts["Review revised budget"].waitForExistence(timeout: 12))
+            XCTAssertFalse(app.staticTexts["Review lab budget"].exists)
+        }
+    }
+
     func testToolbarShowsSyncActivityDuringSlowRefresh() throws {
         let library = """
         {"hq_mobile":1,"projects":[],"todos":[],"routines":[

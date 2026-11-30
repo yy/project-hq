@@ -54,6 +54,9 @@ struct ProjectsView: View {
     @State private var routines: [LiveHQ.Library.Routine] = []
     @State private var statuses: [String] = []
     @State private var pending: [MobileEdit] = []
+    @State private var pendingCaptures: [MobileCapture] = []
+    @State private var lastCapture: MobileCapture?
+    @State private var captureToReveal: MobileCapture?
     @State private var issues: [String] = []
     @State private var actionSheet: ActionSheet?
     @State private var showingSettings = false
@@ -108,6 +111,7 @@ struct ProjectsView: View {
         }
         .task {
             if let id = liveID {
+                pendingCaptures = (try? LiveHQ.pendingCaptures(id)) ?? pendingCaptures
                 if let cached = try? Data(contentsOf: LiveHQ.cache(id)),
                    let library = try? LiveHQ.Library.decode(cached) { display(library, id: id) }
             }
@@ -192,21 +196,12 @@ struct ProjectsView: View {
                 }
             }
             .sheet(isPresented: $showingSettings) {
-                MobileSettingsView(pendingCount: pending.count, notice: connectionNotice, selectFolder: selectFolder)
+                MobileSettingsView(pendingCount: pending.count + pendingCaptures.count, notice: connectionNotice, selectFolder: selectFolder)
             }
             .navigationDestination(for: Destination.self) { destination in
                 switch destination {
                 case .todos:
-                    List {
-                        ForEach([false, true], id: \.self) { waiting in
-                            let group = availableTodos.filter { $0.waiting == waiting }
-                            if !group.isEmpty {
-                                Section(waiting ? "Waiting" : "Available") { ForEach(group) { todoRow($0) } }
-                            }
-                        }
-                    }
-                    .overlay { if availableTodos.isEmpty { ContentUnavailableView("No todos", systemImage: "checklist") } }
-                    .listStyle(.plain).navigationTitle("Todos").refreshable { await refresh() }
+                    todoList(availableTodos)
                 case .waiting, .allProjects:
                     let waiting = destination == .waiting
                     let cards = waiting ? visible.filter { $0.status == "waiting" || $0.status == "submitted" } : visible
@@ -269,12 +264,20 @@ struct ProjectsView: View {
     private var captureBar: some View {
         HStack {
             if saved {
-                Label(demo ? "Task saved to Todos" : "Task saved", systemImage: "checkmark.circle")
+                Label("Task saved to Todos", systemImage: "checkmark.circle")
                     .font(.subheadline)
                     .task {
-                        do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                        do { try await Task.sleep(for: .seconds(6)) } catch { return }
                         saved = false
                     }
+                if let lastCapture {
+                    Button("View") {
+                        captureToReveal = lastCapture
+                        if navigation.last != .todos { navigation.append(.todos) }
+                        saved = false
+                    }
+                    .accessibilityLabel("View saved todo")
+                }
             }
             Spacer()
             Button {
@@ -322,6 +325,8 @@ struct ProjectsView: View {
         routines = library.routines ?? []
         statuses = library.statuses ?? []
         pending = (try? LiveHQ.pending(id)) ?? pending
+        pendingCaptures = ((try? LiveHQ.pendingCaptures(id)) ?? pendingCaptures)
+            .filter { library.received_captures?.contains($0.id) != true }
         issues = (UserDefaults.standard.dictionary(forKey: LiveHQ.issuesKey(id)) as? [String: String] ?? [:]).values.sorted()
     }
 
@@ -369,6 +374,46 @@ struct ProjectsView: View {
         Button(waiting ? "Available" : "Waiting", systemImage: waiting ? "tray" : "hourglass") {
             submit(target, "set_waiting", waiting: !waiting)
         }.tint(.purple)
+    }
+
+    private func todoList(_ todos: [LiveHQ.Library.Todo]) -> some View {
+        let focusedRow: String? = captureToReveal.flatMap { capture in
+            if pendingCaptures.contains(where: { $0.id == capture.id }) { return capture.id.uuidString }
+            let revision = capture.todoRevision
+            if let row = todos.first(where: { $0.revision == revision }) { return String(row.id) }
+            // Identical todo lines have no editable revision. The newly appended copy is last.
+            let title = capture.text.split(separator: " ").filter { !"@&+".contains($0.first!) }.joined(separator: " ")
+            return todos.filter { $0.revision == nil && $0.title == title }.max { $0.line < $1.line }.map { String($0.id) }
+        }
+        return ScrollViewReader { reader in
+            List {
+                ForEach([false, true], id: \.self) { waiting in
+                    let group = todos.filter { $0.waiting == waiting }
+                    if !group.isEmpty || (!waiting && !pendingCaptures.isEmpty) {
+                        Section(waiting ? "Waiting" : "Available") {
+                            if !waiting {
+                                ForEach(pendingCaptures) { capture in
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "circle").foregroundStyle(.secondary)
+                                        Text(capture.text)
+                                    }
+                                    .id(capture.id.uuidString)
+                                }
+                            }
+                            ForEach(group) { todo in todoRow(todo).id(String(todo.id)) }
+                        }
+                    }
+                }
+            }
+            .overlay {
+                if todos.isEmpty && pendingCaptures.isEmpty { ContentUnavailableView("No todos", systemImage: "checklist") }
+            }
+            .listStyle(.plain).navigationTitle("Todos").refreshable { await refresh() }
+            .task(id: focusedRow) {
+                if let focusedRow { reader.scrollTo(focusedRow, anchor: .center) }
+            }
+            .onDisappear { captureToReveal = nil }
+        }
     }
 
     private func todoRow(_ todo: LiveHQ.Library.Todo, onPlate: Bool = false) -> some View {
@@ -511,12 +556,15 @@ struct ProjectsView: View {
         let text = draft
         do {
             if let id = liveID {
-                try await Task.detached { try LiveHQ.capture(text, id: id) }.value
+                let item = try await Task.detached { try LiveHQ.capture(text, id: id) }.value
+                pendingCaptures = (try? LiveHQ.pendingCaptures(id)) ?? (pendingCaptures + [item])
+                lastCapture = item
+                if navigation.last == .todos { captureToReveal = item }
             } else if let sampleFolder {
                 try await Task.detached { try Workspace.capture(text, in: sampleFolder) }.value
             } else { return }
             draft = ""; problem = nil; capturing = false; saved = true
-            await refresh()
+            Task { await refresh() }
         } catch { problem = error.localizedDescription }
     }
 }
