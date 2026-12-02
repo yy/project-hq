@@ -481,6 +481,33 @@ pub fn set_task_priority(
     )
 }
 
+pub fn reorder_tasks(hq_dir: &Path, order: &[(usize, &str)]) -> Result<(), TaskError> {
+    let current = read_task_text(hq_dir, TODO_FILE)?;
+    let mut lines: Vec<_> = current.split('\n').map(str::to_owned).collect();
+    let mut seen = std::collections::HashSet::new();
+    let today = Local::now().date_naive();
+    for (index, &(line, expected)) in order.iter().enumerate() {
+        let raw = lines
+            .get_mut(line)
+            .filter(|raw| raw.strip_suffix('\r').unwrap_or(raw) == expected && seen.insert(line))
+            .ok_or(TaskError::Conflict)?;
+        let mut task = Task::parse(expected, line, today)?;
+        if task.completed.is_some() {
+            return Err(TaskError::Conflict);
+        }
+        let priority = Some(((order.len() - index) * 10) as f64);
+        if task.priority != priority {
+            task.priority = priority;
+            let mut replacement = task.active_line();
+            if raw.ends_with('\r') {
+                replacement.push('\r');
+            }
+            *raw = replacement;
+        }
+    }
+    write_task_text_if_unchanged(hq_dir, TODO_FILE, &current, &lines.join("\n"))
+}
+
 pub fn defer_task(
     hq_dir: &Path,
     line: usize,

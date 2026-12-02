@@ -367,7 +367,9 @@
   .plate-project-actions .card-defer:hover { background: var(--bg); }
   .routine-row > div { min-width: 0; overflow-wrap: anywhere; }
 
-  .task-row.dragging {
+  .plate-section [draggable="true"] { cursor: grab; }
+
+  .task-row.dragging, .plate-section .dragging {
     opacity: 0.35;
   }
 
@@ -375,11 +377,11 @@
     grid-template-columns: 26px minmax(0, 1fr) 44px auto auto;
   }
 
-  .task-row.drop-before {
+  .task-row.drop-before, .plate-project.drop-before {
     box-shadow: 0 -3px 0 var(--accent);
   }
 
-  .task-row.drop-after {
+  .task-row.drop-after, .plate-project.drop-after {
     box-shadow: 0 3px 0 var(--accent);
   }
 
@@ -2971,11 +2973,73 @@ function renderPlate() {
     const rows = document.createElement("div");
     rows.className = "routine-list";
     items[key].forEach(item => rows.appendChild(createRow(item)));
+    if (key !== "routines" && items[key].length > 1) {
+      bindPlateReordering(rows, items[key], key);
+    }
     if (!items[key].length) rows.innerHTML = `<div class="empty-state">${searchQuery ? "No matches." : empty}</div>`;
     section.appendChild(rows);
     view.appendChild(section);
   }
   schedulePlateRefresh();
+}
+
+function bindPlateReordering(list, items, key) {
+  let source = null;
+  const rows = [...list.children];
+  const clear = row => row.classList.remove("drop-before", "drop-after");
+  rows.forEach((row, index) => {
+    row.draggable = true;
+    const isAfter = event => {
+      const { top, height } = row.getBoundingClientRect();
+      return event.clientY > top + height / 2;
+    };
+    row.addEventListener("dragstart", event => {
+      source = index;
+      event.dataTransfer.setData("text/plain", key);
+      event.dataTransfer.effectAllowed = "move";
+      requestAnimationFrame(() => { if (source === index) row.classList.add("dragging"); });
+    });
+    row.addEventListener("dragover", event => {
+      if (source === null || source === index) return;
+      event.preventDefault();
+      row.classList.toggle("drop-before", !isAfter(event));
+      row.classList.toggle("drop-after", isAfter(event));
+    });
+    row.addEventListener("dragleave", event => { if (!row.contains(event.relatedTarget)) clear(row); });
+    row.addEventListener("dragend", () => {
+      source = null;
+      row.classList.remove("dragging");
+      rows.forEach(clear);
+    });
+    row.addEventListener("drop", event => {
+      if (source === null || source === index) return;
+      event.preventDefault();
+      clear(row);
+      const destination = index + Number(isAfter(event)) - Number(source < index);
+      if (destination === source) return;
+      const ordered = items.slice();
+      ordered.splice(destination, 0, ...ordered.splice(source, 1));
+      void savePlateOrder(key, ordered);
+    });
+  });
+}
+
+async function savePlateOrder(key, ordered) {
+  const isProject = key === "projects";
+  const body = isProject ? { files: ordered.map(item => item.file) }
+    : ordered.map(task => ({ line: task.line, expected: task.raw }));
+  try {
+    const response = await hqFetch(isProject ? "/api/reorder" : "/api/task/reorder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error((await response.json()).error || `Reorder failed (${response.status})`);
+    if (isProject) await fetchProjects();
+    else { await fetchTasks(); refreshUndoState(); }
+  } catch (error) {
+    toast("Error: " + error.message);
+  }
 }
 
 function projectMoveControl(p, onPlate = false) {

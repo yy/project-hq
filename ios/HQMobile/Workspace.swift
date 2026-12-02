@@ -182,9 +182,13 @@ enum LiveHQ {
             let line: Int
             let title: String
             let due, revision: String?
+            let order_revision: String?
             var deferred_until: String?
             var waiting: Bool
             var id: Int { line }
+            var orderItem: MobileEdit.OrderItem? {
+                (revision ?? order_revision).map { .init(line: line, revision: $0) }
+            }
             var plateFrom: Date? {
                 guard let due = Workspace.availableFrom(due) else { return nil }
                 return Calendar.current.date(byAdding: .day, value: -7, to: due)

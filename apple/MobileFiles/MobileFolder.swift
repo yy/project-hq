@@ -14,11 +14,18 @@ public struct MobileCapture: Codable, Equatable, Sendable {
 }
 
 public struct MobileEdit: Codable, Equatable, Identifiable, Sendable {
+    struct OrderItem: Codable, Hashable, Sendable {
+        var file: String? = nil
+        var line: Int? = nil
+        let revision: String
+    }
+
     public let workspace, id: UUID
     public let title, revision, action: String
     public let project, status, waiting_on, until, date: String?
     public let waiting: Bool?
     public let routine, at: String?
+    var order: [OrderItem]? = nil
 
     func targets(project: String?, routine: String?, revision: String) -> Bool {
         if let file = self.project { return file == project }

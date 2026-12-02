@@ -31,7 +31,7 @@ The todo cutoff includes the date seven local calendar days from today.
 My Plate refreshes on data changes, entry, local midnight, and the next scheduled availability or deferral boundary.
 
 Todo and routine rows reuse the existing editors, completion, deferral, and Undo behavior.
-Todo drag ordering is available in Todos.
+Drag a project or todo within its My Plate section to save its priority order. On iPhone, tap Reorder, drag the rows, then tap Done. Both devices use the same priorities. A Mac Undo restores the order before the move.
 Select a project title to open it, or use Move and Defer directly on its row.
 
 These inclusion rules are deterministic and separate from the overviews described in [[Design-AI-overviews-and-chat]].

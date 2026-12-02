@@ -169,6 +169,50 @@ final class HQMobileUITests: XCTestCase {
         }
     }
 
+    func testReorderProjectsAndTodosOnMyPlate() throws {
+        let library = """
+        {"hq_mobile":1,"projects":[
+          {"id":"projects/a.md","revision":"pa","title":"Project Alpha","status":"my-plate","notes":"","stale":false,"priority":10},
+          {"id":"projects/b.md","revision":"pb","title":"Project Beta","status":"my-plate","notes":"","stale":false,"priority":10}],
+         "todos":[{"line":1,"revision":"ta","title":"Todo Alpha","waiting":false,"due":"2001-01-01"},
+                  {"line":2,"revision":"tb","title":"Todo Beta","waiting":false,"due":"2001-01-02"}]}
+        """
+        try withLibrary(library) { app, captures in
+            let bar = app.navigationBars["My Plate"]
+            let reorder = bar.buttons["Reorder"]
+            XCTAssertTrue(reorder.waitForExistence(timeout: 12))
+            reorder.tap()
+
+            func moveAbove(_ title: String, _ target: String) {
+                let handle = app.descendants(matching: .any).matching(NSPredicate(
+                    format: "label CONTAINS[c] %@ AND label CONTAINS[c] %@", "Reorder", title
+                )).firstMatch
+                XCTAssertTrue(handle.waitForExistence(timeout: 5), app.debugDescription)
+                let row = app.staticTexts[target]
+                XCTAssertTrue(row.exists)
+                let destination = app.coordinate(withNormalizedOffset: CGVector(
+                    dx: handle.frame.midX / app.frame.width,
+                    dy: (row.frame.midY - 12) / app.frame.height
+                ))
+                handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    .press(forDuration: 0.25, thenDragTo: destination)
+                XCTAssertLessThan(app.staticTexts[title].frame.minY, row.frame.minY)
+            }
+
+            moveAbove("Todo Beta", "Todo Alpha")
+            moveAbove("Project Beta", "Project Alpha")
+            bar.buttons["Done"].tap()
+            try checkEdits(in: captures) { edits, _ in
+                let orders = edits.compactMap { edit -> [String]? in
+                    (edit["order"] as? [[String: Any]])?.compactMap { $0["revision"] as? String }
+                }
+                return orders.contains(["tb", "ta"]) && orders.contains(["pb", "pa"])
+            }
+            XCTAssertLessThan(app.staticTexts["Todo Beta"].frame.minY, app.staticTexts["Todo Alpha"].frame.minY)
+            XCTAssertLessThan(app.staticTexts["Project Beta"].frame.minY, app.staticTexts["Project Alpha"].frame.minY)
+        }
+    }
+
     func testRoutineActions() throws {
         let library = """
         {"hq_mobile":1,"projects":[],"todos":[],"routines":[

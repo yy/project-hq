@@ -40,8 +40,8 @@ use crate::routine::{
     Routine, RoutineError, RoutineInput,
 };
 use crate::task::{
-    complete_task, create_task, defer_task, ensure_task_files, load_tasks, set_task_priority,
-    update_task, Task, TaskError, TaskInput, DONE_FILE, TODO_FILE,
+    complete_task, create_task, defer_task, ensure_task_files, load_tasks, reorder_tasks,
+    set_task_priority, update_task, Task, TaskError, TaskInput, DONE_FILE, TODO_FILE,
 };
 use crate::timeline::{build_timeline, TimelineResponse};
 use crate::undo::{UndoError, UndoManager, UndoResult, UndoStatus};
@@ -351,24 +351,39 @@ async fn post_task_priority(
     })
 }
 
-fn mutate_task(
+async fn post_task_reorder(
+    State(state): State<Arc<AppState>>,
+    Json(order): Json<Vec<TaskMutationRequest>>,
+) -> ApiResult<OkResponse> {
+    let _mutation = state.mutations.lock().await;
+    let order: Vec<_> = order
+        .iter()
+        .map(|task| (task.line, task.expected.as_str()))
+        .collect();
+    mutate_task(&state, "Reorder tasks", |hq_dir| {
+        reorder_tasks(hq_dir, &order)?;
+        Ok(OkResponse { ok: true })
+    })
+}
+
+fn mutate_task<T>(
     state: &Arc<AppState>,
     label: &str,
-    mutation: impl FnOnce(&std::path::Path) -> Result<Task, TaskError>,
-) -> ApiResult<Task> {
+    mutation: impl FnOnce(&std::path::Path) -> Result<T, TaskError>,
+) -> ApiResult<T> {
     ensure_task_files(&state.hq_dir).map_err(task_error_response)?;
     let files = vec![TODO_FILE.to_string()];
     let undo = state
         .undo
         .capture_files(&state.hq_dir, &files)
         .map_err(undo_error_response)?;
-    let task = mutation(&state.hq_dir).map_err(task_error_response)?;
+    let result = mutation(&state.hq_dir).map_err(task_error_response)?;
     state
         .undo
         .record_files(&state.hq_dir, label, undo)
         .map_err(undo_error_response)?;
     let _ = state.tx.send(());
-    Ok(Json(task))
+    Ok(Json(result))
 }
 
 #[derive(serde::Deserialize)]
@@ -1369,6 +1384,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/task/complete", post(post_task_complete))
         .route("/api/task/defer", post(post_task_defer))
         .route("/api/task/priority", post(post_task_priority))
+        .route("/api/task/reorder", post(post_task_reorder))
         .route("/api/routines", get(get_routines).post(post_routine))
         .route("/api/routine/complete", post(post_routine_complete))
         .route("/api/routine/skip", post(post_routine_skip))

@@ -8,6 +8,8 @@ The blue **+** saves a capture on the phone. iCloud carries it to the Mac, where
 
 ## Quick actions
 
+On My Plate, tap **Reorder**, drag projects or todos within their sections, and tap **Done**. The order syncs with the Mac.
+
 Swipe a project, todo, or routine all the way right to defer it until tomorrow. A shorter right swipe reveals **Defer** for choosing another date. Swipe left to choose a project status or move a todo between Available and Waiting. Tap the circle beside a todo or routine to complete it. On a routine, the ellipsis menu offers **Defer** and **Skip this occurrence**. Swiping left also reveals Skip. Edits appear on the phone immediately and sync when desktop HQ is running. If the item changed independently, the home screen shows which edit needs review.
 
 ## Connect once

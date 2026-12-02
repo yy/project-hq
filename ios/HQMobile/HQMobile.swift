@@ -75,6 +75,9 @@ struct ProjectsView: View {
     @State private var navigation: [Destination] = []
     @State private var refreshID: UUID?
     @State private var showsSyncActivity = false
+    @State private var plateEditMode: EditMode = .inactive
+    @State private var plateOrderDrafts: [PlateGroup: [MobileEdit.OrderItem]] = [:]
+    @State private var savingPlateOrder = false
     @FocusState private var editingTitle: Bool
 
     var body: some View {
@@ -142,7 +145,10 @@ struct ProjectsView: View {
     }
 
     private func reviewNavigation(visible: [Card], projected: [Card], availableTodos: [LiveHQ.Library.Todo], now: Date) -> some View {
-        NavigationStack(path: $navigation) {
+        let cards = visible.filter { $0.status == "my-plate" }
+        let due = availableTodos.filter { ($0.plateFrom ?? .distantFuture) <= now }
+        let canReorder = canReorderPlate(.projects, cards.map(projectOrderItem)) || canReorderPlate(.todos, due.map(\.orderItem))
+        return NavigationStack(path: $navigation) {
             List {
                 if let connectionNotice, connectionNotice != .waiting || !hasLibrary {
                     Section {
@@ -165,10 +171,11 @@ struct ProjectsView: View {
                     }
                 }
                 if hasLibrary || sampleFolder != nil {
-                    plateSections(projects: visible, todos: availableTodos, now: now)
+                    plateSections(projects: cards, todos: due, now: now)
                 }
             }
             .listStyle(.plain)
+            .environment(\.editMode, $plateEditMode)
             .navigationTitle("My Plate")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -191,6 +198,12 @@ struct ProjectsView: View {
                         .accessibilityLabel("Syncing")
                         .accessibilityIdentifier("sync-activity")
                         .allowsHitTesting(false)
+                    }
+                    if canReorder || plateEditMode.isEditing {
+                        Button(plateEditMode.isEditing ? "Done" : "Reorder") {
+                            if plateEditMode.isEditing { finishPlateOrder() }
+                            else { withAnimation { plateEditMode = .active } }
+                        }
                     }
                     Button("Settings", systemImage: "gearshape") { showingSettings = true }
                 }
@@ -297,24 +310,90 @@ struct ProjectsView: View {
     }
 
     @ViewBuilder private func plateSections(projects: [Card], todos: [LiveHQ.Library.Todo], now: Date) -> some View {
-        let cards = projects.filter { $0.status == "my-plate" }
-        let due = todos.filter { ($0.plateFrom ?? .distantFuture) <= now }.sorted { ($0.due ?? "") < ($1.due ?? "") }
+        let cards = orderedPlateRows(projects, group: .projects, key: projectOrderItem)
+        let due = orderedPlateRows(todos, group: .todos, key: { $0.orderItem })
+        let projectKeys = cards.map(projectOrderItem)
+        let todoKeys = due.map(\.orderItem)
         let available = routines.filter { routine in
             guard (routine.availableFrom ?? .distantFuture) <= now else { return false }
             guard let edit = pending.first(where: { $0.routine == routine.id && $0.revision == routine.revision }) else { return true }
             return edit.action == "defer" && (Workspace.availableFrom(edit.until) ?? .distantFuture) <= now
         }
         if !due.isEmpty {
-            Section("Todos") { ForEach(due) { todoRow($0, onPlate: true) } }
+            Section("Todos") {
+                ForEach(due) { todoRow($0, onPlate: true) }
+                    .onMove(perform: plateMove(.todos, todoKeys))
+            }
         }
         if !cards.isEmpty {
-            Section("Projects") { ForEach(cards) { projectRow($0) } }
+            Section("Projects") {
+                ForEach(cards) { projectRow($0) }
+                    .onMove(perform: plateMove(.projects, projectKeys))
+            }
         }
         if !available.isEmpty {
             Section("Routines") { ForEach(available) { routineRow($0) } }
         }
         if cards.isEmpty && due.isEmpty && available.isEmpty {
             ContentUnavailableView("Nothing on your plate", systemImage: "checkmark.circle")
+        }
+    }
+
+    private enum PlateGroup: String, CaseIterable {
+        case projects, todos
+        var action: String { "reorder_" + rawValue }
+    }
+
+    private func projectOrderItem(_ card: Card) -> MobileEdit.OrderItem? {
+        card.revision.map { .init(file: card.id, revision: $0) }
+    }
+
+    private func canReorderPlate(_ group: PlateGroup, _ keys: [MobileEdit.OrderItem?]) -> Bool {
+        liveID != nil && !savingPlateOrder && keys.count > 1
+            && !pending.contains { $0.action == group.action }
+            && keys.allSatisfy { item in
+                guard let item else { return false }
+                return !pending.contains { $0.targets(project: item.file, routine: nil, revision: item.revision) }
+            }
+    }
+
+    private func orderedPlateRows<Row>(_ rows: [Row], group: PlateGroup, key: (Row) -> MobileEdit.OrderItem?) -> [Row] {
+        guard let order = plateOrderDrafts[group] ?? pending.first(where: { $0.action == group.action })?.order else { return rows }
+        let byKey = Dictionary(uniqueKeysWithValues: rows.compactMap { row in key(row).map { ($0, row) } })
+        let ordered = order.compactMap { byKey[$0] }
+        guard ordered.count == order.count else { return rows }
+        let keys = Set(order)
+        var next = ordered.makeIterator()
+        return rows.map { row in
+            guard let item = key(row), keys.contains(item) else { return row }
+            return next.next() ?? row
+        }
+    }
+
+    private func plateMove(_ group: PlateGroup, _ keys: [MobileEdit.OrderItem?]) -> ((IndexSet, Int) -> Void)? {
+        guard plateEditMode.isEditing, canReorderPlate(group, keys) else { return nil }
+        return { source, destination in
+            let previous = keys.compactMap { $0 }
+            var order = previous
+            order.move(fromOffsets: source, toOffset: destination)
+            if order != previous { plateOrderDrafts[group] = order }
+        }
+    }
+
+    private func finishPlateOrder() {
+        withAnimation { plateEditMode = .inactive }
+        guard let liveID, !plateOrderDrafts.isEmpty else { return }
+        let edits = PlateGroup.allCases.compactMap { group -> MobileEdit? in
+            guard let order = plateOrderDrafts[group] else { return nil }
+            return MobileEdit(workspace: liveID, id: UUID(), title: "My Plate " + group.rawValue,
+                              revision: group.action, action: group.action, project: nil, status: nil,
+                              waiting_on: nil, until: nil, date: nil, waiting: nil, routine: nil, at: nil, order: order)
+        }
+        savingPlateOrder = true
+        Task {
+            await enqueue(edits, workspace: liveID)
+            plateOrderDrafts = [:]
+            savingPlateOrder = false
         }
     }
 
@@ -333,6 +412,7 @@ struct ProjectsView: View {
     private func editable(_ target: EditTarget?) -> EditTarget? {
         guard let target, !pending.contains(where: {
             $0.targets(project: target.project, routine: target.routine, revision: target.revision)
+                || $0.order?.contains { $0.file == target.project && $0.revision == target.revision } == true
         }) else { return nil }
         return target
     }
@@ -345,14 +425,17 @@ struct ProjectsView: View {
                               until: until, date: action == "complete" ? QuickActionSheet.day(.now) : nil, waiting: waiting,
                               routine: target.routine, at: ["complete_routine", "skip_routine"].contains(action) ? Date.now.ISO8601Format() : nil)
         actionSheet = nil
-        Task {
-            do {
-                try await Task.detached { try LiveHQ.save(edit) }.value
-                pending = try LiveHQ.pending(liveID)
-                saved = false
-                await refresh()
-            } catch { problem = error.localizedDescription }
-        }
+        Task { await enqueue([edit], workspace: liveID) }
+    }
+
+    private func enqueue(_ edits: [MobileEdit], workspace: UUID) async {
+        do {
+            try await Task.detached { for edit in edits { try LiveHQ.save(edit) } }.value
+        } catch { problem = error.localizedDescription }
+        guard liveID == workspace else { return }
+        pending = (try? LiveHQ.pending(workspace)) ?? pending
+        saved = false
+        await refresh()
     }
 
     private func deferButton(_ target: EditTarget) -> some View {

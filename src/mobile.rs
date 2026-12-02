@@ -59,9 +59,11 @@ pub fn library(root: &Path, model: &str, receipts: &Path) -> Result<Value> {
         .iter()
         .filter(|task| task.completed.is_none())
         .map(|task| {
+            let revision = hash(task.raw.as_bytes());
+            let unique = counts[task.raw.as_str()] == 1;
             json!({"line": task.line, "title": task.title, "due": task.due,
             "waiting": task.waiting, "deferred_until": task.deferred_until,
-            "revision": (counts[task.raw.as_str()] == 1).then(|| hash(task.raw.as_bytes()))})
+            "revision": unique.then_some(&revision), "order_revision": (!unique).then_some(&revision)})
         })
         .collect();
     let routines = crate::routine::map_routines(root, |r, source| {
@@ -209,6 +211,12 @@ pub struct Edit {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Change {
+    ReorderProjects {
+        order: Vec<ProjectOrderItem>,
+    },
+    ReorderTodos {
+        order: Vec<TodoOrderItem>,
+    },
     Move {
         status: String,
         waiting_on: Option<String>,
@@ -228,6 +236,18 @@ enum Change {
     Complete {
         date: NaiveDate,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProjectOrderItem {
+    file: String,
+    revision: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TodoOrderItem {
+    line: usize,
+    revision: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -286,6 +306,13 @@ fn apply_edit(root: &Path, undo: &crate::undo::UndoManager, edit: &Edit) -> Resu
     use crate::mover::{defer_project, move_project, MoveOptions};
     use crate::task::{complete_task, defer_task, load_tasks, update_task, TaskInput, DONE_FILE};
     let stale = "This item changed on the Mac. Refresh and try again.";
+    if edit.project.is_none() && edit.routine.is_none() {
+        match &edit.change {
+            Change::ReorderProjects { order } => return apply_project_order(root, undo, order),
+            Change::ReorderTodos { order } => return apply_todo_order(root, undo, order),
+            _ => {}
+        }
+    }
     let (draft, label) = if let Some(file) = &edit.routine {
         if edit.project.is_some() {
             return Err("Ambiguous mobile edit target.".into());
@@ -395,9 +422,125 @@ fn apply_edit(root: &Path, undo: &crate::undo::UndoManager, edit: &Edit) -> Resu
     Ok(())
 }
 
+fn apply_project_order(
+    root: &Path,
+    undo: &crate::undo::UndoManager,
+    order: &[ProjectOrderItem],
+) -> Result<()> {
+    let stale = "A project changed on the Mac. Refresh and try again.";
+    let config = Config::load(root);
+    let mut files = Vec::with_capacity(order.len());
+    for item in order {
+        let (track, name) = item.file.split_once('/').ok_or(stale)?;
+        if !config.tracks.iter().any(|t| t == track)
+            || name.contains('/')
+            || config.skip_files.iter().any(|n| n == name)
+            || files.contains(&item.file)
+        {
+            return Err(stale.into());
+        }
+        let source = crate::project_file::read_project_text(root, &item.file)?;
+        if hash(source.as_bytes()) != item.revision
+            || Project::from_text(&source, track, &item.file).is_none_or(|p| p.status != "my-plate")
+        {
+            return Err(stale.into());
+        }
+        files.push(item.file.clone());
+    }
+    let draft = undo.capture_files(root, &files)?;
+    crate::mover::reorder_projects(root, &files)?;
+    undo.record_files(root, "Reorder projects", draft)?;
+    Ok(())
+}
+
+fn apply_todo_order(
+    root: &Path,
+    undo: &crate::undo::UndoManager,
+    order: &[TodoOrderItem],
+) -> Result<()> {
+    let stale = "A todo changed on the Mac. Refresh and try again.";
+    let tasks = crate::task::load_tasks(root)?;
+    let mut by_revision = std::collections::HashMap::<_, Vec<_>>::new();
+    for task in tasks.iter().filter(|task| task.completed.is_none()) {
+        by_revision
+            .entry(hash(task.raw.as_bytes()))
+            .or_default()
+            .push(task);
+    }
+    let mut references = Vec::with_capacity(order.len());
+    for item in order {
+        let matches = by_revision.get(&item.revision).ok_or(stale)?;
+        let task = match matches.as_slice() {
+            [unique] => *unique,
+            many => many
+                .iter()
+                .copied()
+                .find(|task| task.line == item.line)
+                .ok_or(stale)?,
+        };
+        references.push((task.line, task.raw.as_str()));
+    }
+    let draft = undo.capture_files(root, &[TODO_FILE.to_owned()])?;
+    crate::task::reorder_tasks(root, &references)?;
+    undo.record_files(root, "Reorder tasks", draft)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reorder_plate_todos_validates_the_entire_order_and_can_be_undone() {
+        let vault = tempfile::tempdir().unwrap();
+        let receipts = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        ensure_task_files(root).unwrap();
+        let original = "First due:2026-11-28\nSecond @desk due:2026-11-29\nThird due:2026-11-30\n";
+        fs::write(root.join(TODO_FILE), original).unwrap();
+        let undo = crate::undo::UndoManager::new();
+        let mut order: Vec<_> = original
+            .lines()
+            .enumerate()
+            .map(|(line, raw)| TodoOrderItem {
+                line,
+                revision: hash(raw.as_bytes()),
+            })
+            .collect();
+        order.swap(0, 1);
+        let mut edit = Edit {
+            id: "dc1f1185-8075-4d07-9fe1-7ad73091c242".into(),
+            revision: "reorder_todos".into(),
+            project: None,
+            routine: None,
+            change: Change::ReorderTodos { order },
+        };
+        let run = |edit: &Edit| {
+            receive_edit(root, receipts.path(), &undo, edit)
+                .unwrap()
+                .message
+        };
+        assert!(run(&edit).is_none());
+        let tasks = crate::task::load_tasks(root).unwrap();
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|task| task.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Second", "First", "Third"]
+        );
+        assert_eq!(tasks[0].contexts, ["desk"]);
+        assert_eq!(undo.undo(root).unwrap().label, "Reorder tasks");
+        assert_eq!(fs::read_to_string(root.join(TODO_FILE)).unwrap(), original);
+        assert!(run(&edit).is_none());
+        assert_eq!(fs::read_to_string(root.join(TODO_FILE)).unwrap(), original);
+
+        edit.id = "871747bb-3eb3-4778-a928-78d93db3e230".into();
+        let modified = original.replace("Third", "Third revised");
+        fs::write(root.join(TODO_FILE), &modified).unwrap();
+        assert!(run(&edit).is_some());
+        assert_eq!(fs::read_to_string(root.join(TODO_FILE)).unwrap(), modified);
+    }
 
     #[test]
     fn task_edits_follow_unique_revisions_and_never_replay_after_undo() {
