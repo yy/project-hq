@@ -1,5 +1,5 @@
 #!/bin/bash
-# Command Center installation: ask HQ to save and quit, never force it closed.
+# rig installation: ask HQ to save and quit, never force it closed.
 set -euo pipefail
 
 running_hq_pids() { /usr/bin/pgrep -f '/HQ[.]app/Contents/MacOS/HQ( |$)' || true; }

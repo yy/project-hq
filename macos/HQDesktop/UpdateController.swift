@@ -183,14 +183,14 @@ final class UpdateController: ObservableObject {
     }
 
     func prepareForExternalUpdate(requestID: UUID) {
-        Self.logger.info("Command Center update requested.")
+        Self.logger.info("rig update requested.")
         guard !checking, !stopped else { return }
         checking = true
         operation = Task {
             defer { checking = false; operation = nil }
-            status = "Command Center requested an update; checking for idle chats and saved edits."
+            status = "Update requested by rig; checking for idle chats and saved edits."
             guard await prepareIdleWindows() != nil else {
-                status = "HQ is busy. Command Center left it open; retry the update when idle."
+                status = "HQ is busy. rig left it open; retry the update when idle."
                 return
             }
             var quitting = false
@@ -208,11 +208,11 @@ final class UpdateController: ObservableObject {
                     }
                     try FileManager.default.moveItem(at: pending, to: ready)
                 }
-                status = "Closing HQ for the Command Center update…"
+                status = "Closing HQ for the rig update…"
                 quitting = true
                 terminate()
             } catch {
-                status = "Command Center update was cancelled; HQ is still open."
+                status = "The rig update was cancelled; HQ is still open."
             }
         }
     }

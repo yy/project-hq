@@ -8,7 +8,7 @@ Updates wait for running or queued agents, project overview generation, network 
 Every window must be idle; a failed draft save prevents restart.
 The server also checks background conversations before shutdown.
 
-Command Center uses the same idle checks for manual suite updates.
+`rig` uses the same idle checks for manual suite updates.
 It builds first, then sends `hq://prepare-update?request=<uuid>` to the running app.
 Update URLs reuse an existing dashboard window so retries cannot create fresh, non-idle windows.
 HQ saves drafts and atomically acknowledges that request before quitting; a cancelled or expired request cannot close the app later.

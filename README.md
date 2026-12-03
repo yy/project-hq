@@ -145,7 +145,7 @@ HQ_DIR=/path/to/hq ./script/build_and_run.sh
 
 The default, `--verify`, `--logs`, and `--telemetry` modes replace the existing app and open the canonical `/Applications/HQ.app` bundle.
 `--dist` only creates the distributable archive and does not replace or launch the installed app.
-Command Center uses `--update`, which saves chats and asks HQ to quit through its idle checks.
+`rig update` uses `--update`, which saves chats and asks HQ to quit through its idle checks.
 Busy apps and older builds that cannot acknowledge the request remain open; the update returns a temporary deferral.
 
 ### How it works
